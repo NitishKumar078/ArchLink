@@ -7,7 +7,9 @@ import {
 import { FileNode, type FileNodeData } from './FileNode.tsx';
 import { layout, grow, type XY } from './layout.ts';
 import { CATEGORY_STYLES, edgeStyle, styleFor } from './theme.ts';
-import type { ToWebview, FromWebview, ViewState, GraphStats } from '../protocol.ts';
+import type {
+  ToWebview, FromWebview, ViewState, GraphStats, NodeDetails, FileStatus,
+} from '../protocol.ts';
 import type { Category } from '../analyzer/types.ts';
 import type { ExploredGraph } from '../analyzer/query.ts';
 
@@ -21,12 +23,17 @@ interface Handlers {
   onExpand: (id: string) => void;
   onCollapse: (id: string) => void;
   onExpandBranch: (id: string) => void;
+  onReveal: (id: string, line: number, character: number) => void;
+  onFocus: (id: string) => void;
+  onRequestDetails: (id: string) => void;
 }
 
 function buildFlow(
   g: ExploredGraph,
   hidden: Set<Category>,
   search: string,
+  fileStatus: Record<string, FileStatus>,
+  details: Record<string, NodeDetails>,
   handlers: Handlers,
 ): { nodes: Node[]; edges: Edge[] } {
   const visible = new Set(
@@ -49,6 +56,10 @@ function buildFlow(
         directive: n.directive,
         // Search dims rather than removes, so the graph keeps its shape.
         dimmed: q.length > 0 && !n.id.toLowerCase().includes(q),
+        status: fileStatus[n.id],
+        signatures: n.signatures,
+        details: details[n.id],
+        hops: n.hops,
         collapsed: n.collapsed,
         isExpanded: n.isExpanded,
         ...handlers,
@@ -120,6 +131,8 @@ function Graph() {
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [hidden, setHidden] = useState<Set<Category>>(new Set());
+  const [fileStatus, setFileStatus] = useState<Record<string, FileStatus>>({});
+  const [details, setDetails] = useState<Record<string, NodeDetails>>({});
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges] = useEdgesState<Edge>([]);
   /** Current on-screen position of every node, so expanding never moves them. */
@@ -127,6 +140,8 @@ function Graph() {
   /** Positions the user dragged; these also survive an explicit Re-layout. */
   const draggedRef = useRef<Record<string, XY>>({});
   const anchorRef = useRef<string | null>(null);
+  /** Detects a re-analysis, after which cached neighbour lists are stale. */
+  const totalRef = useRef<number>(-1);
   const didFitRef = useRef(false);
   const { fitView, getZoom } = useReactFlow();
   /** The node the user last opened, so the view can follow what they clicked. */
@@ -136,6 +151,9 @@ function Graph() {
     onExpand: (id) => { focusRef.current = id; post({ type: 'expand', id }); },
     onCollapse: (id) => { focusRef.current = id; post({ type: 'collapse', id }); },
     onExpandBranch: (id) => { focusRef.current = id; post({ type: 'expandBranch', id }); },
+    onReveal: (id, line, character) => post({ type: 'openFile', id, line, character }),
+    onFocus: (id) => post({ type: 'setAnchor', id }),
+    onRequestDetails: (id) => post({ type: 'requestDetails', id }),
   }), []);
 
   // --- messages from the extension
@@ -143,6 +161,11 @@ function Graph() {
     const onMessage = (ev: MessageEvent<ToWebview>) => {
       const msg = ev.data;
       if (msg.type === 'status') { setStatus(msg.text); return; }
+      if (msg.type === 'fileStatus') { setFileStatus(msg.status); return; }
+      if (msg.type === 'details') {
+        setDetails((cur) => ({ ...cur, [msg.id]: msg.details }));
+        return;
+      }
       if (msg.type === 'error') { setError(msg.message); return; }
       if (msg.type === 'graph') {
         setError(null);
@@ -151,7 +174,12 @@ function Graph() {
         setStats(msg.stats);
         setAvailable(msg.availableCategories);
         setHidden(new Set(msg.state.hidden));
+        setFileStatus(msg.status);
         // A new anchor is a new exploration, so start its arrangement fresh.
+        if (msg.graph.totalNodesInProject !== totalRef.current) {
+          totalRef.current = msg.graph.totalNodesInProject;
+          setDetails({});
+        }
         if (anchorRef.current !== msg.graph.anchor) {
           anchorRef.current = msg.graph.anchor;
           draggedRef.current = msg.positions ?? {};
@@ -168,10 +196,30 @@ function Graph() {
   // --- rebuild + lay out whenever the data or the filters change
   useEffect(() => {
     if (!g) return;
-    const flow = buildFlow(g, hidden, search, handlers);
+    const flow = buildFlow(g, hidden, search, fileStatus, details, handlers);
+    // Anything not already placed is arriving now, and says so, so it can
+    // announce itself instead of blinking into existence.
+    const known = positionsRef.current;
+    const firstPaint = !didFitRef.current;
     // Additive: everything already on screen keeps its position, so expanding
     // a node grows the picture instead of rearranging it.
-    const positioned = grow(flow.nodes, flow.edges, positionsRef.current);
+    const positioned = grow(flow.nodes, flow.edges, known).map((n) =>
+      known[n.id]
+        ? n
+        : {
+            ...n,
+            data: {
+              ...n.data,
+              entering: true,
+              // On the first paint the graph unfolds outward from the anchor,
+              // which is the one moment the order is worth showing. Later
+              // arrivals are a direct answer to a click, so they come at once.
+              enterDelay: firstPaint
+                ? Math.min((n.data as { hops?: number }).hops ?? 0, 7) * 34
+                : 0,
+            },
+          },
+    );
     const next: Record<string, XY> = {};
     for (const n of positioned) {
       if (!n.id.startsWith('unresolved:')) next[n.id] = n.position;
@@ -180,6 +228,21 @@ function Graph() {
 
     setNodes(positioned);
     setEdges(flow.edges);
+
+    // The flag has to be transient: `onlyRenderVisibleElements` remounts a
+    // node whenever it scrolls back into view, and a stale flag would make it
+    // re-animate every time the user pans.
+    const settle = setTimeout(() => {
+      setNodes((cur) =>
+        cur.some((n) => (n.data as { entering?: boolean }).entering)
+          ? cur.map((n) =>
+              (n.data as { entering?: boolean }).entering
+                ? { ...n, data: { ...n.data, entering: false } }
+                : n,
+            )
+          : cur,
+      );
+    }, 900);
     // Frame the whole graph only on an anchor's first render. After that,
     // follow what the user just opened: pan to the clicked node and whatever
     // appeared next to it, at the current zoom, so the view neither jumps nor
@@ -190,7 +253,7 @@ function Graph() {
     if (!didFitRef.current) {
       didFitRef.current = true;
       const t = setTimeout(() => void fitView({ padding: 0.18, duration: 300 }), 60);
-      return () => clearTimeout(t);
+      return () => { clearTimeout(t); clearTimeout(settle); };
     }
 
     if (focus) {
@@ -211,9 +274,11 @@ function Graph() {
           maxZoom: zoom,
         });
       }, 60);
-      return () => clearTimeout(t);
+      return () => { clearTimeout(t); clearTimeout(settle); };
     }
-  }, [g, hidden, search, handlers, setNodes, setEdges, fitView, getZoom]);
+
+    return () => clearTimeout(settle);
+  }, [g, hidden, search, fileStatus, details, handlers, setNodes, setEdges, fitView, getZoom]);
 
   const handleNodesChange = useCallback(
     (changes: NodeChange<Node>[]) => {
@@ -244,7 +309,7 @@ function Graph() {
     if (!g) return;
     draggedRef.current = {};
     post({ type: 'savePositions', anchor: g.anchor, positions: {} });
-    const flow = buildFlow(g, hidden, search, handlers);
+    const flow = buildFlow(g, hidden, search, fileStatus, details, handlers);
     const positioned = layout(flow.nodes, flow.edges, {});
     const next: Record<string, XY> = {};
     for (const n of positioned) {
@@ -254,7 +319,7 @@ function Graph() {
     setNodes(positioned);
     setEdges(flow.edges);
     setTimeout(() => void fitView({ padding: 0.18, duration: 300 }), 60);
-  }, [g, hidden, search, handlers, setNodes, setEdges, fitView]);
+  }, [g, hidden, search, fileStatus, details, handlers, setNodes, setEdges, fitView]);
 
   const toggleCategory = (c: Category) => {
     const next = new Set(hidden);
@@ -292,6 +357,9 @@ function Graph() {
     );
   }
 
+  const counts = { modified: 0, new: 0 };
+  for (const st of Object.values(fileStatus)) counts[st]++;
+
   const openCount = state.expanded.length;
   const stillHidden = g.nodes.reduce((sum, n) => sum + n.collapsed, 0);
 
@@ -303,7 +371,6 @@ function Graph() {
           title={`Open ${g.anchor}`}
           onClick={() => post({ type: 'openFile', id: g.anchor })}
         >
-          <span className="anchor__icon">◎</span>
           {g.anchor}
         </button>
 
@@ -341,17 +408,20 @@ function Graph() {
         <input
           className="search"
           type="search"
-          placeholder="dim non-matching..."
+          placeholder="Highlight by path"
+          aria-label="Highlight files whose path matches"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
 
-        <button onClick={relayout} title="Discard dragged positions and re-run layout">
-          Re-layout
-        </button>
-        <button onClick={() => post({ type: 'reanalyze' })} title="Re-scan the workspace">
-          Re-analyze
-        </button>
+        <div className="group-end">
+          <button onClick={relayout} title="Discard dragged positions and re-run layout">
+            Re-layout
+          </button>
+          <button onClick={() => post({ type: 'reanalyze' })} title="Re-scan the workspace">
+            Re-analyze
+          </button>
+        </div>
       </div>
 
       <div className="legend">
@@ -407,6 +477,16 @@ function Graph() {
         <span><b>{g.edges.length}</b> edges</span>
         <span>{openCount} expanded</span>
         {stillHidden > 0 ? <span className="dim">{stillHidden} collapsed</span> : null}
+        {counts.modified > 0 ? (
+          <span className="st-modified" title="Changed since the last commit, or not yet saved">
+            {counts.modified} modified
+          </span>
+        ) : null}
+        {counts.new > 0 ? (
+          <span className="st-new" title="Not in the last commit">
+            {counts.new} new
+          </span>
+        ) : null}
         {stats ? (
           <>
             <span>{stats.barrelChains} barrel chains</span>
@@ -427,7 +507,7 @@ function Graph() {
           </span>
         ) : null}
         <span className="dim hint">
-          + = expand · shift+ = whole branch · click = open · dbl-click = re-centre
+          + = expand · ⌄ = inspect · click = open · dbl-click = re-centre
         </span>
       </div>
     </div>

@@ -65,6 +65,7 @@ export function analyze(root: string, opts: AnalyzeOptions = {}): Graph {
       routePath,
       directive: parse.directive,
       exports: parse.localExports,
+      signatures: parse.signatures.length ? parse.signatures : undefined,
       hasSyntaxError: parse.hasSyntaxError || undefined,
     });
 

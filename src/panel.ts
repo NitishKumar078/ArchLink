@@ -3,9 +3,41 @@ import * as path from 'node:path';
 import { analyze } from './analyzer/index.ts';
 import { explore, branchFrom, type Direction } from './analyzer/query.ts';
 import type { Graph, Category } from './analyzer/types.ts';
-import type { FromWebview, ToWebview, ViewState, GraphStats } from './protocol.ts';
+import type {
+  FromWebview, ToWebview, ViewState, GraphStats, NeighbourRef, FileStatus,
+} from './protocol.ts';
 
 const POSITIONS_KEY = 'archlink.positions.v1';
+
+/**
+ * Values from the git extension's own Status enum - only the ones that mean
+ * "this file is not in the last commit". Everything else we track is an edit
+ * to a file git already knows about.
+ */
+const GIT_STATUS_NEW = new Set([
+  1, // INDEX_ADDED
+  7, // UNTRACKED
+  9, // INTENT_TO_ADD
+]);
+
+/** The slice of the built-in git extension's API we actually use. */
+interface GitChange {
+  uri: vscode.Uri;
+  status: number;
+}
+interface GitRepo {
+  state: {
+    workingTreeChanges: GitChange[];
+    indexChanges: GitChange[];
+    /** Split out by newer VS Code; older ones leave these in the working tree. */
+    untrackedChanges?: GitChange[];
+    onDidChange: vscode.Event<void>;
+  };
+}
+interface GitApi {
+  repositories: GitRepo[];
+  onDidOpenRepository: vscode.Event<GitRepo>;
+}
 
 /** Ceiling for one "expand everything below" action, and for the view overall. */
 const BRANCH_LIMIT = 400;
@@ -23,6 +55,10 @@ export class GraphPanel {
   /** Set once the webview says it is listening, so we never post into the void. */
   private ready = false;
   private pendingAnalysis: Promise<void> | undefined;
+  /** Node ids with unsaved or uncommitted edits, and what kind. */
+  private status = new Map<string, FileStatus>();
+  private git: GitApi | undefined;
+  private modifiedTimer: ReturnType<typeof setTimeout> | undefined;
 
   static show(context: vscode.ExtensionContext, anchorFsPath?: string): void {
     const column = vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One;
@@ -64,7 +100,79 @@ export class GraphPanel {
       this.disposables,
     );
 
+    this.watchModified();
     void this.analyzeAndSend(anchorFsPath);
+  }
+
+  // ------------------------------------------------------- modified tracking
+
+  /**
+   * "Modified" means both halves of what the editor itself shows: unsaved
+   * buffers, and files git reports as changed. Either one is a reason to look
+   * at a node twice, and showing only one of them would be the confusing half.
+   */
+  private watchModified(): void {
+    const bump = (): void => {
+      clearTimeout(this.modifiedTimer);
+      // Typing fires per keystroke; only the dirty *flag* matters, so coalesce.
+      this.modifiedTimer = setTimeout(() => this.refreshStatus(), 250);
+    };
+
+    this.disposables.push(
+      vscode.workspace.onDidChangeTextDocument(bump),
+      vscode.workspace.onDidSaveTextDocument(bump),
+      vscode.workspace.onDidCloseTextDocument(bump),
+      new vscode.Disposable(() => clearTimeout(this.modifiedTimer)),
+    );
+
+    // The built-in git extension already computes working-tree status; there is
+    // no reason for us to shell out to git and keep a second answer.
+    const ext = vscode.extensions.getExtension<{ getAPI(v: 1): GitApi }>('vscode.git');
+    void ext?.activate().then((api) => {
+      this.git = api.getAPI(1);
+      const listen = (repo: GitRepo) =>
+        this.disposables.push(repo.state.onDidChange(() => bump()));
+      this.git.repositories.forEach(listen);
+      this.disposables.push(this.git.onDidOpenRepository((r) => { listen(r); bump(); }));
+      bump();
+    }, () => undefined);
+  }
+
+  private refreshStatus(): void {
+    const graph = this.graph;
+    if (!graph) return;
+
+    const next = new Map<string, FileStatus>();
+    const add = (fsPath: string, status: FileStatus): void => {
+      const rel = path.relative(graph.root, fsPath).split(path.sep).join('/');
+      if (!rel || rel.startsWith('..') || !graph.nodes.has(rel)) return;
+      // A file git has never seen stays new even once it is also edited, so
+      // `new` always wins over a later `modified` for the same file.
+      if (status === 'new' || !next.has(rel)) next.set(rel, status);
+    };
+
+    for (const repo of this.git?.repositories ?? []) {
+      const st = repo.state;
+      for (const c of [...st.workingTreeChanges, ...st.indexChanges]) {
+        add(c.uri.fsPath, GIT_STATUS_NEW.has(c.status) ? 'new' : 'modified');
+      }
+      for (const c of st.untrackedChanges ?? []) add(c.uri.fsPath, 'new');
+    }
+    // An unsaved buffer is a change git cannot see yet.
+    for (const doc of vscode.workspace.textDocuments) {
+      if (doc.isDirty) add(doc.uri.fsPath, 'modified');
+    }
+
+    if (
+      next.size === this.status.size &&
+      [...next].every(([id, st]) => this.status.get(id) === st)
+    ) {
+      return;
+    }
+    this.status = next;
+    if (this.ready) {
+      this.post({ type: 'fileStatus', status: Object.fromEntries(next) });
+    }
   }
 
   // ---------------------------------------------------------------- messaging
@@ -131,6 +239,35 @@ export class GraphPanel {
         this.send();
         break;
 
+      case 'requestDetails': {
+        const graph = this.graph;
+        if (!graph) break;
+        const imports: NeighbourRef[] = [];
+        const dependents: NeighbourRef[] = [];
+        const seen = new Set<string>();
+
+        for (const e of graph.edges) {
+          const out = e.from === msg.id;
+          if (!out && e.to !== msg.id) continue;
+          const other = out ? e.to : e.from;
+          // The same specifier can appear twice (two bindings, one target);
+          // the line is what makes an occurrence distinct.
+          const key = `${out}|${other}|${e.at.line}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const ref: NeighbourRef = {
+            id: other,
+            label: (other && graph.nodes.get(other)?.label) || e.specifier,
+            specifier: e.specifier,
+            kind: e.kind,
+            at: e.at,
+          };
+          (out ? imports : dependents).push(ref);
+        }
+        this.post({ type: 'details', id: msg.id, details: { imports, dependents } });
+        break;
+      }
+
       case 'openFile':
         await this.openFile(msg.id, msg.line, msg.character);
         break;
@@ -180,6 +317,8 @@ export class GraphPanel {
           (keepAnchor && graph.nodes.has(keepAnchor) ? keepAnchor : undefined) ??
           this.pickAnchor(graph, anchorFsPath);
 
+        this.status.clear();
+        this.refreshStatus();
         if (this.ready) this.send();
       } catch (err) {
         const message = err instanceof Error ? `${err.message}\n\n${err.stack ?? ''}` : String(err);
@@ -265,6 +404,7 @@ export class GraphPanel {
       stats,
       positions: saved[this.state.anchor] ?? {},
       availableCategories: [...present].sort(),
+      status: Object.fromEntries(this.status),
     });
   }
 

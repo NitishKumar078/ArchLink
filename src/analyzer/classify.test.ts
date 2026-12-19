@@ -5,7 +5,7 @@ import { parseFile } from './parse.ts';
 import type { ParseResult } from './parse.ts';
 
 const EMPTY: ParseResult = {
-  imports: [], reExports: [], localExports: [], jsxNames: new Set(),
+  imports: [], reExports: [], localExports: [], signatures: [], jsxNames: new Set(),
   callsCreateContext: false, definesComponent: false, definesHook: false,
   typeOnlyModule: false, hasSyntaxError: false,
 };

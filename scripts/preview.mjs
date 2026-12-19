@@ -14,6 +14,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import * as esbuild from 'esbuild';
 import { analyze } from '../src/analyzer/index.ts';
 
@@ -59,6 +60,25 @@ const stats = {
   analysisMs,
 };
 
+// Stands in for the extension's git tracking, so both status colours can be
+// seen here too. Out of a repo this is simply empty.
+const status = {};
+try {
+  const out = execFileSync('git', ['-C', graph.root, 'status', '--porcelain', '-z'], {
+    encoding: 'utf8',
+  });
+  for (const entry of out.split('\0')) {
+    if (!entry) continue;
+    const xy = entry.slice(0, 2);
+    const id = entry.slice(3);
+    if (!graph.nodes.has(id)) continue;
+    // Porcelain XY: '??' is untracked and 'A' in either column is staged-new.
+    status[id] = xy === '??' || xy.includes('A') ? 'new' : 'modified';
+  }
+} catch {
+  // not a repo, or no git on PATH
+}
+
 fs.mkdirSync('out', { recursive: true });
 
 // The whole project graph, so the browser-side engine can explore it freely.
@@ -70,6 +90,7 @@ fs.writeFileSync(path.join('out', 'graph.json'), JSON.stringify({
   direction,
   stats,
   availableCategories: [...new Set([...graph.nodes.values()].map((n) => n.category))].sort(),
+  status,
 }));
 
 // The real query module, bundled for the browser. It imports only types, so
@@ -146,6 +167,7 @@ const html = `<!DOCTYPE html>
       stats: raw.stats,
       positions: {},
       availableCategories: raw.availableCategories,
+      status: raw.status ?? {},
     }, '*');
   }
 
@@ -166,6 +188,28 @@ const html = `<!DOCTYPE html>
         case 'collapseAll': state.expanded = []; send(); break;
         case 'setAnchor': state.anchor = m.id; state.expanded = []; send(); break;
         case 'requery': Object.assign(state, m.state); send(); break;
+        case 'requestDetails': {
+          // Mirrors GraphPanel.onMessage's own handler, over the same edges.
+          const imports = [], dependents = [], seen = new Set();
+          for (const e of graph.edges) {
+            const out = e.from === m.id;
+            if (!out && e.to !== m.id) continue;
+            const other = out ? e.to : e.from;
+            const key = \`\${out}|\${other}|\${e.at.line}\`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const ref = {
+              id: other,
+              label: (other && graph.nodes.get(other)?.label) || e.specifier,
+              specifier: e.specifier,
+              kind: e.kind,
+              at: e.at,
+            };
+            (out ? imports : dependents).push(ref);
+          }
+          window.postMessage({ type: 'details', id: m.id, details: { imports, dependents } }, '*');
+          break;
+        }
         default: break; // openFile / savePositions are no-ops out of the editor
       }
     },

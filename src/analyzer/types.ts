@@ -1,3 +1,5 @@
+import type { ExportSignature } from './parse.ts';
+
 /** Node categories. Framework-specific ones come first; `module` is the fallback. */
 export type Category =
   | 'route'          // app/**/page.tsx, pages/**/*.tsx
@@ -55,6 +57,8 @@ export interface GraphNode {
   routePath?: string;
   directive?: 'use client' | 'use server';
   exports: string[];
+  /** What each export takes and returns, for the node's details panel. */
+  signatures?: ExportSignature[];
   hasSyntaxError?: boolean;
 }
 

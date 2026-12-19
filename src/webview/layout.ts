@@ -1,8 +1,8 @@
 import dagre from '@dagrejs/dagre';
 import type { Edge, Node } from '@xyflow/react';
 
-export const NODE_W = 208;
-export const NODE_H = 46;
+export const NODE_W = 264;
+export const NODE_H = 64;
 const RANK_GAP = 90;
 const NODE_GAP = 18;
 

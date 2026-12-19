@@ -133,3 +133,57 @@ test('export enum and export namespace are collected as value exports', () => {
   const n = parseFile('/x/ns.ts', 'export namespace Foo { export const a = 1; }\n');
   assert.ok(n.localExports.includes('Foo'));
 });
+
+// ---------------------------------------------------------------- signatures
+
+const SIGS = parseFile('/x/components/Card.tsx', `
+interface CardProps { title: string; count?: number; onPick: (id: string) => void }
+export function Card({ title, onPick, ...rest }: CardProps) { return <div>{title}</div>; }
+export const useCount = (start: number, step = 1): number => start + step;
+export const Banner: React.FC<CardProps> = () => <b/>;
+export async function load(id: string) { return fetch(id); }
+export const MAX: number = 10;
+export default function Page() { return <Card title="x" onPick={() => {}} />; }
+export interface Shape { w: number }
+export class Store {}
+`);
+const sig = (name: string) => SIGS.signatures.find((s) => s.name === name)!;
+
+test('reads component props, their types and optionality', () => {
+  const c = sig('Card');
+  assert.equal(c.kind, 'component');
+  assert.equal(c.propsType, 'CardProps');
+  assert.deepEqual(c.props.map((p) => p.name), ['title', 'onPick', '...rest']);
+  assert.equal(c.props[0].type, 'string');
+  assert.equal(c.props[1].type, '(id: string) => void');
+  assert.equal(c.returns, 'JSX.Element');
+});
+
+test('an undestructured props type is expanded, optional members included', () => {
+  const b = sig('Banner');
+  assert.equal(b.kind, 'component');
+  assert.deepEqual(b.props.map((p) => p.name), ['title', 'count', 'onPick']);
+  assert.equal(b.props[1].optional, true);
+});
+
+test('a multi-parameter function lists its parameters, not a props bag', () => {
+  const h = sig('useCount');
+  assert.equal(h.kind, 'hook');
+  assert.deepEqual(h.props.map((p) => p.name), ['start', 'step']);
+  assert.equal(h.props[1].optional, true);
+  assert.equal(h.returns, 'number');
+});
+
+test('return value falls back to Promise for async and JSX for components', () => {
+  assert.equal(sig('load').returns, 'Promise<…>');
+  assert.equal(sig('default').kind, 'component');
+  assert.equal(sig('default').returns, 'JSX.Element');
+  assert.deepEqual(sig('default').props, []);
+});
+
+test('consts, types and classes are reported without inventing a signature', () => {
+  assert.equal(sig('MAX').kind, 'const');
+  assert.equal(sig('MAX').returns, 'number');
+  assert.deepEqual(sig('Shape').props.map((p) => p.name), ['w']);
+  assert.equal(sig('Store').kind, 'class');
+});
